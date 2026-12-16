@@ -1529,6 +1529,7 @@ async function fetchCinejoy(serverName) {
     const e = new Error('Playlist error: ' + playlistProblem(resp.status, data));
     e.noRetry = resp.status === 400 || resp.status === 451;
     e.warming = !!(data && data.code === 'warming');
+    e.code = data && data.code;
     throw e;
   }
   const stream = data.stream && data.stream[0];
@@ -1994,7 +1995,7 @@ async function loadStream(tryNo) {
       if (token !== loadToken) return;
       return loadStream(tryNo + 1);
     }
-    showError(e.message || 'Playlist error: stream unavailable.');
+    showError(e.message || 'Playlist error: stream unavailable.', e.code);
   }
 }
 
@@ -2037,13 +2038,16 @@ function hideWarn() {
   clearTimeout(warnTimer);
 }
 
-function showError(msg) {
+function showError(msg, code) {
   hideWarn();
   stopWatchdog();
   const heading = errorScreen.querySelector('h2');
-  if (heading) heading.textContent = /^Playlist/i.test(String(msg)) ? 'Playlist Error' : 'Playback Error';
+  const notAvailable = code === 'no_source';
+  if (heading) heading.textContent = notAvailable ? 'Not Available Yet' : (/^Playlist/i.test(String(msg)) ? 'Playlist Error' : 'Playback Error');
   loading.classList.add('hidden');
-  errorText.textContent = msg;
+  errorText.textContent = notAvailable
+    ? 'We checked every source and could not find a stream for this title yet. New releases can take a few days to appear. Please check back later.'
+    : msg;
   errorScreen.classList.add('show');
   updateTitleCard();
 }
