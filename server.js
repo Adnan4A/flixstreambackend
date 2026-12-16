@@ -186,9 +186,10 @@ eval(fs.readFileSync(path.join(__dirname, 'fullCrypto.js'), 'utf8') + `
     global._Wa = Wa;
 `);
 
+const punkflix = require('./cine_api/punkflix.js');
 const BASE = 'https://hongkong.lordflix.club';
 const CDN_HOST = 'thx.earthcleaner.cc';
-const DRAGON_NAMES = { Lisbon: 'Vhagar', Solara: 'Caraxes', Athens: 'Syrax', Joy: 'Meleys', Castle: 'Sunfyre', Sakura: 'Vermithor', Canaias: 'Seasmoke' };
+const DRAGON_NAMES = { Lisbon: 'Vhagar', Solara: 'Caraxes', Athens: 'Syrax', Joy: 'Meleys', Castle: 'Sunfyre', Sakura: 'Vermithor', Canaias: 'Seasmoke', Punkflix: 'Balerion' };
 const SOURCE_BY_SERVER = Object.fromEntries(
     Object.entries(DRAGON_NAMES).flatMap(([src, dragon]) => [
         [src.toLowerCase(), src],
@@ -266,10 +267,44 @@ async function resolveCinejoyPreferClean(cj, mediaType, ctx, preferred, exclude)
 
     let lastErr = null;
     let sawWarming = false;
+    let sawDirty = false;
     let lastProviders = [];
     const triedUrls = new Set();
+    let triedPunkflix = false;
+
+    async function tryPunkflix() {
+        if (triedPunkflix) return null;
+        triedPunkflix = true;
+        if (excluded.has('punkflix') || excluded.has('balerion')) return null;
+        try {
+            const info = await punkflix.resolve(mediaType, ctx);
+            if (!info || !looksLikeStreamUrl(info.url)) return null;
+            const probe = await probePlaylistPlayable(info.url);
+            if (probe.ok) {
+                console.log('punkflix accept ->', info.provider, 'm3u8 ok', info.maxRes ? info.maxRes + 'p' : '');
+                const mergedProviders = lastProviders.slice();
+                if (!mergedProviders.some((p) => p && p.name === 'Punkflix')) {
+                    mergedProviders.push({ name: 'Punkflix', status: 'ok' });
+                }
+                return Object.assign(info, {
+                    providers: mergedProviders,
+                    _playable: { kind: 'hls', maxRes: info.maxRes || 0 },
+                });
+            }
+            console.error('punkflix skip playlist not playable', probe.reason || probe.http);
+        } catch (e) {
+            console.error('punkflix fallback:', e.message);
+        }
+        return null;
+    }
+
+    if (preferred && preferred.toLowerCase() === 'punkflix') {
+        const pf = await tryPunkflix();
+        if (pf) return pf;
+    }
 
     async function trySource(src, allowDirty) {
+        if (String(src).toLowerCase() === 'punkflix') return null;
         const info = await cj.resolve(mediaType, ctx, undefined, src);
         if (Array.isArray(info && info.providers)) {
             lastProviders = info.providers;
@@ -293,6 +328,7 @@ async function resolveCinejoyPreferClean(cj, mediaType, ctx, preferred, exclude)
         if (!streamHostAcceptable(info.url, allowDirty)) {
             const host = (() => { try { return new URL(info.url).hostname; } catch { return '?'; } })();
             if (!allowDirty && isDirtyCdnHost(host)) {
+                sawDirty = true;
                 console.error('cinejoy skip', src, 'dirty host deferred', host);
                 return null;
             }
@@ -326,8 +362,9 @@ async function resolveCinejoyPreferClean(cj, mediaType, ctx, preferred, exclude)
         return null;
     }
 
-    // Pass 1: clean hosts only. Pass 2: allow dirty CDNs so auto never dies on Solara alone.
+    // Pass 1: clean hosts only. Pass 2: allow dirty CDNs only if pass 1 actually deferred one.
     for (const allowDirty of [false, true]) {
+        if (allowDirty && !sawDirty) break;
         for (let i = 0; i < order.length; i++) {
             const src = order[i];
             try {
@@ -346,6 +383,10 @@ async function resolveCinejoyPreferClean(cj, mediaType, ctx, preferred, exclude)
             }
         }
     }
+
+    // Direct fallback after all Cinejoy sources are exhausted.
+    const pfFallback = await tryPunkflix();
+    if (pfFallback) return pfFallback;
 
     if (sawWarming) throw new Error('playlist warming: the source is still preparing this title');
     throw lastErr || new Error('No playable m3u8 from any cinejoy server');
@@ -584,6 +625,9 @@ const CINEJOY_CDN_HEADERS = {
     Origin: 'https://cinejoy.pk',
     Accept: '*/*',
 };
+function upstreamHeadersFor(url) {
+    return punkflix.isPunkflixHost(url) ? punkflix.PUNKFLIX_HEADERS : CINEJOY_CDN_HEADERS;
+}
 const renditionCache = new Map();
 const RENDITION_TTL_MS = 3 * 60 * 1000;
 
@@ -605,14 +649,17 @@ function firstPlaylistUris(playlistText, playlistUrl, limit) {
 
 function headOk(url, maxSec = 8) {
     if (require('./proxypool.js').shouldProxy(url)) return Promise.resolve(true);
+    const hdrs = upstreamHeadersFor(url);
+    const args = [
+        '-sS', '-I', '-o', '/dev/null', '-w', '%{http_code}',
+        '--max-time', String(maxSec),
+        '-H', 'Origin: ' + hdrs.Origin,
+        '-H', 'Referer: ' + hdrs.Referer,
+    ];
+    if (hdrs['User-Agent']) args.push('-H', 'User-Agent: ' + hdrs['User-Agent']);
+    args.push(url);
     return new Promise((resolve) => {
-        const child = spawn('/usr/bin/curl', [
-            '-sS', '-I', '-o', '/dev/null', '-w', '%{http_code}',
-            '--max-time', String(maxSec),
-            '-H', 'Origin: https://cinejoy.pk',
-            '-H', 'Referer: https://cinejoy.pk/',
-            url,
-        ], { stdio: ['ignore', 'pipe', 'ignore'] });
+        const child = spawn('/usr/bin/curl', args, { stdio: ['ignore', 'pipe', 'ignore'] });
         let out = '';
         const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch (e) {} resolve(false); }, (maxSec + 1) * 1000);
         child.stdout.on('data', (d) => { out += d.toString(); });
@@ -677,15 +724,16 @@ async function renditionPlayable(mediaPlaylistUrl) {
     if (cached && Date.now() - cached.at < cached.ttl) return cached.ok;
     const { impersonatedRequest } = require('./browserfetch.js');
     let ok = false;
+    const hdrs = upstreamHeadersFor(mediaPlaylistUrl);
     try {
         let up = null;
         try {
-            up = await impersonatedRequest(mediaPlaylistUrl, { headers: CINEJOY_CDN_HEADERS, timeoutMs: 8000 });
+            up = await impersonatedRequest(mediaPlaylistUrl, { headers: hdrs, timeoutMs: 8000 });
         } catch (e) { up = null; }
         // Cold titles can take 20s+ to answer the first time, then are instant.
         // A timeout is not a verdict, so wait once more before giving up.
         if (!up || !up.status) {
-            up = await impersonatedRequest(mediaPlaylistUrl, { headers: CINEJOY_CDN_HEADERS, timeoutMs: 32000 });
+            up = await impersonatedRequest(mediaPlaylistUrl, { headers: hdrs, timeoutMs: 32000 });
         }
         const text = up && up.body ? up.body.toString('latin1') : '';
         if (up && up.status >= 200 && up.status < 300 && text.startsWith('#EXTM3U')) {
@@ -716,13 +764,23 @@ async function keepPlayableRenditions(text, masterUrl) {
         catch { return u; }
     };
     const lines = String(text).split(/\r?\n/);
+    const isPf = punkflix.isPunkflixHost(masterUrl);
     const jobs = [];
+    const dropLine = new Set();
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
         // Demuxed audio lives in its own playlist. It must be kept (otherwise the video is
         // silent) and is only dropped when that audio playlist itself is dead.
-        const media = /^#EXT-X-MEDIA:/i.test(line) ? line.match(/URI="([^"]+)"/i) : null;
-        if (media) jobs.push({ kind: 'media', line: i, url: abs(media[1]) });
+        if (/^#EXT-X-MEDIA:/i.test(line)) {
+            if (/TYPE=SUBTITLES/i.test(line)) {
+                // Punkflix embedded subtitle playlists use relative .vtt paths that 404;
+                // working .vtt tracks come from the JSON subtitles array instead.
+                if (isPf) dropLine.add(i);
+                continue;
+            }
+            const media = line.match(/URI="([^"]+)"/i);
+            if (media) jobs.push({ kind: 'media', line: i, url: abs(media[1]) });
+        }
         if (/^#EXT-X-STREAM-INF:/i.test(line)) {
             const next = lines[i + 1] ? lines[i + 1].trim() : '';
             if (next && !next.startsWith('#')) jobs.push({ kind: 'var', inf: i, urlLine: i + 1, url: abs(next) });
@@ -732,7 +790,6 @@ async function keepPlayableRenditions(text, masterUrl) {
         job,
         ok: job.url ? await renditionPlayable(job.url) : false,
     })));
-    const dropLine = new Set();
     let videos = 0;
     let videosOk = 0;
     for (const { job, ok } of results) {
@@ -749,8 +806,15 @@ async function keepPlayableRenditions(text, masterUrl) {
     }
     if (!videosOk) return { text: '', ok: false, dropped: videos };
     const kept = lines.filter((_, i) => !dropLine.has(i));
-    const hasMedia = kept.some((l) => /^#EXT-X-MEDIA:/i.test(l));
-    const outLines = hasMedia ? kept : kept.map((l) => l.replace(/,AUDIO="[^"]*"/ig, ''));
+    const hasAudio = kept.some((l) => /^#EXT-X-MEDIA:.*TYPE=AUDIO/i.test(l));
+    const hasSubs = kept.some((l) => /^#EXT-X-MEDIA:.*TYPE=SUBTITLES/i.test(l));
+    const outLines = kept.map((l) => {
+        if (!/^#EXT-X-STREAM-INF:/i.test(l)) return l;
+        let s = l;
+        if (!hasAudio) s = s.replace(/,AUDIO="[^"]*"/ig, '');
+        if (!hasSubs) s = s.replace(/,SUBTITLES="[^"]*"/ig, '');
+        return s;
+    });
     if (videos - videosOk > 0) {
         console.error('cinejoy dropped dead renditions', videos - videosOk, 'of', videos, masterUrl);
     }
@@ -909,7 +973,7 @@ function warmUpMaster(masterText, masterUrl) {
     uris.slice(0, 2).forEach((u) => {
         (async () => {
             try {
-                const up = await impersonatedRequest(u, { headers: CINEJOY_CDN_HEADERS, timeoutMs: 90000 });
+                const up = await impersonatedRequest(u, { headers: upstreamHeadersFor(u), timeoutMs: 90000 });
                 const text = up && up.body ? up.body.toString('latin1') : '';
                 if (up && up.status >= 200 && up.status < 300 && text.startsWith('#EXTM3U')) {
                     await Promise.all(firstPlaylistUris(text, u, 3).map((seg) => headOk(seg, 60)));
@@ -925,7 +989,7 @@ async function probePlaylistPlayable(streamUrl) {
     const { impersonatedRequest } = require('./browserfetch.js');
     const up = await Promise.race([
         impersonatedRequest(streamUrl, {
-            headers: { Referer: 'https://cinejoy.pk/', Origin: 'https://cinejoy.pk' },
+            headers: upstreamHeadersFor(streamUrl),
             timeoutMs: 30000,
         }),
         new Promise((_, reject) => setTimeout(() => reject(new Error('playlist probe timeout')), 34000)),
@@ -933,7 +997,9 @@ async function probePlaylistPlayable(streamUrl) {
     const status = up && up.status;
     const head = up && up.body ? up.body.subarray(0, 16).toString('latin1') : '';
     if (status === 451 || status === 403) {
-        try { markHostBlocked(new URL(streamUrl).hostname); } catch {}
+        if (!punkflix.isPunkflixHost(streamUrl)) {
+            try { markHostBlocked(new URL(streamUrl).hostname); } catch {}
+        }
         return { ok: false, http: status, reason: 'cdn_blocked_' + status };
     }
     if (status < 200 || status >= 300) {
@@ -1485,10 +1551,10 @@ const server = http.createServer(async (req, res) => {
             let sniff = info._playable && info._playable.kind
                 ? { kind: info._playable.kind, maxRes: info._playable.maxRes || 0 }
                 : { kind: 'unknown', maxRes: 0 };
-            if (sniff.kind === 'unknown' && !isHostBlocked(new URL(info.url).hostname)) {
+            if (sniff.kind === 'unknown' && !punkflix.isPunkflixHost(info.url) && !isHostBlocked(new URL(info.url).hostname)) {
                 sniff = await cj.sniff(info.url);
             }
-            if (sniff.kind === 'hls' && !sniff.maxRes) {
+            if (sniff.kind === 'hls' && !sniff.maxRes && !punkflix.isPunkflixHost(info.url)) {
                 try {
                     const detail = await cj.sniff(info.url);
                     if (detail && detail.maxRes) sniff.maxRes = detail.maxRes;
@@ -1499,25 +1565,34 @@ const server = http.createServer(async (req, res) => {
             // which sends Access-Control-Allow-Origin: * — same path cinejoy.pk uses.
             const playlist = '/api/cjproxy?url=' + encodeURIComponent(info.url);
             const activeInternal = info.provider;
+            const serverList = (info.providers || []).map(p => ({
+                name: DRAGON_NAMES[p.name] || p.name,
+                internal: p.name,
+                status: p.status,
+                active: p.name === activeInternal
+            }));
+            if (!serverList.some(s => s.internal === 'Punkflix')) {
+                serverList.push({
+                    name: DRAGON_NAMES.Punkflix,
+                    internal: 'Punkflix',
+                    status: 'ok',
+                    active: activeInternal === 'Punkflix'
+                });
+            }
             const data = {
                 stream: [{
                     playlist,
                     kind: sniff.kind === 'mp4' ? 'mp4' : 'hls',
                     qualities: sniff.maxRes ? [`${sniff.maxRes}p`] : [],
                     rank: sniff.maxRes || 0,
-                    source: 'cinejoy'
+                    source: activeInternal === 'Punkflix' ? 'punkflix' : 'cinejoy'
                 }],
                 alternatives: [],
                 subtitles: mergeSubtitles(info.captions, subRes),
                 meta: { title: typeof parsed.title === 'string' ? parsed.title.slice(0, 200) : String(tmdb) },
                 provider: DRAGON_NAMES[activeInternal] || activeInternal,
                 providerInternal: activeInternal,
-                servers: (info.providers || []).map(p => ({
-                    name: DRAGON_NAMES[p.name] || p.name,
-                    internal: p.name,
-                    status: p.status,
-                    active: p.name === activeInternal
-                }))
+                servers: serverList
             };
             cinejoyCache.set(key, { at: Date.now(), data });
             res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1594,11 +1669,12 @@ const server = http.createServer(async (req, res) => {
                 subOk = up.status >= 200 && up.status < 300;
                 content = subOk ? up.body.toString('utf8') : '';
             } else {
+                const upHdrs = upstreamHeadersFor(target);
                 const subRes = await fetch(target, {
                     headers: {
-                        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
-                        'Referer': 'https://cinejoy.pk/',
-                        'Origin': 'https://cinejoy.pk',
+                        'User-Agent': upHdrs['User-Agent'] || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
+                        'Referer': upHdrs.Referer,
+                        'Origin': upHdrs.Origin,
                         'Accept': 'text/plain,text/vtt,*/*'
                     },
                     signal: AbortSignal.timeout(12000),
@@ -1667,10 +1743,11 @@ const server = http.createServer(async (req, res) => {
         // are small). Everything else keeps the streaming relay below.
         if (ply) {
             const { impersonatedRequest } = require('./browserfetch.js');
+            const plyHdrs = upstreamHeadersFor(target);
             let up;
             for (let attempt = 0; attempt < 3; attempt++) {
                 try {
-                    up = await impersonatedRequest(target, { headers: { 'Referer': 'https://cinejoy.pk/' }, timeoutMs: 20000 });
+                    up = await impersonatedRequest(target, { headers: plyHdrs, timeoutMs: 20000 });
                 } catch (e) {
                     console.error('cjproxy playlist fetch:', e.message);
                     up = null;
@@ -1680,7 +1757,7 @@ const server = http.createServer(async (req, res) => {
                 up = null;
             }
             if (!up) { playlistFail(404); return; }
-            if (up.status === 451 || up.status === 403) markHostBlocked(targetUrl.hostname);
+            if ((up.status === 451 || up.status === 403) && !punkflix.isPunkflixHost(targetUrl.hostname)) markHostBlocked(targetUrl.hostname);
             if (!up.body.length) { playlistFail(404); return; }
             const head = up.body.subarray(0, 16).toString('latin1');
             if (head.startsWith('#EXTM3U')) {
@@ -1708,7 +1785,8 @@ const server = http.createServer(async (req, res) => {
             }
             // Playlist URL but not an m3u8 (rare): serve buffered with type sniffing.
             let ctype = 'application/octet-stream';
-            if (head.includes('ftyp') || up.body.subarray(4, 8).toString('latin1') === 'moof') ctype = 'video/mp4';
+            const box4 = up.body.subarray(4, 8).toString('latin1');
+            if (head.includes('ftyp') || box4 === 'moof' || box4 === 'styp') ctype = 'video/mp4';
             else if (up.body[0] === 0x47) ctype = 'video/mp2t';
             res.writeHead(up.status, Object.assign({ 'Content-Type': ctype, 'Cache-Control': 'no-store' }, corsHdrs));
             res.end(up.body);
@@ -1726,19 +1804,21 @@ const server = http.createServer(async (req, res) => {
             }
             const sniff = up.body.subarray(0, 16).toString('latin1');
             let ct = 'application/octet-stream';
-            if (sniff.includes('ftyp') || up.body.subarray(4, 8).toString('latin1') === 'moof') ct = 'video/mp4';
+            const box4 = up.body.subarray(4, 8).toString('latin1');
+            if (sniff.includes('ftyp') || box4 === 'moof' || box4 === 'styp') ct = 'video/mp4';
             else if (up.body[0] === 0x47) ct = 'video/mp2t';
             res.writeHead(up.status, Object.assign({ 'Content-Type': ct, 'Content-Length': up.body.length, 'Cache-Control': 'no-store' }, corsHdrs));
             res.end(up.body);
             return;
         }
 
+        const upHdrs = upstreamHeadersFor(target);
         const hdrs = {
-            'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+            'User-Agent': upHdrs['User-Agent'] || 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
             'Accept': '*/*',
             'Accept-Language': 'en-US,en;q=0.9',
-            'Origin': 'https://cinejoy.pk',
-            'Referer': 'https://cinejoy.pk/'
+            'Origin': upHdrs.Origin,
+            'Referer': upHdrs.Referer
         };
         if (req.headers.range) hdrs['Range'] = req.headers.range;
         try {
@@ -1762,7 +1842,7 @@ const server = http.createServer(async (req, res) => {
                 }
             }
             if (!proxyRes) { res.writeHead(404, corsHdrs); res.end(); return; }
-            if (proxyRes.status === 451 || proxyRes.status === 403) {
+            if ((proxyRes.status === 451 || proxyRes.status === 403) && !punkflix.isPunkflixHost(targetUrl.hostname)) {
                 markHostBlocked(targetUrl.hostname);
             }
             if (!proxyRes.ok && proxyRes.status !== 206) {
@@ -1799,7 +1879,8 @@ const server = http.createServer(async (req, res) => {
             }
 
             let ctype = proxyRes.headers.get('content-type') || 'application/octet-stream';
-            if (head.includes('ftyp') || firstBuf.subarray(4, 8).toString('latin1') === 'moof') ctype = 'video/mp4';
+            const box4 = firstBuf.subarray(4, 8).toString('latin1');
+            if (head.includes('ftyp') || box4 === 'moof' || box4 === 'styp') ctype = 'video/mp4';
             else if (head.charCodeAt(0) === 0x47) ctype = 'video/mp2t';
             const outHdrs = Object.assign({
                 'Content-Type': ctype,
