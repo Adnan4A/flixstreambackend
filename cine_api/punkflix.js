@@ -5,6 +5,7 @@
 'use strict';
 
 const BASE = 'https://punkflix.net';
+const TMDB_KEY = process.env.TMDB_API_KEY || '8265bd1679663a7ea12ac168da84d2e8';
 const PUNKFLIX_HEADERS = {
     'Origin': 'https://player.vidqueen.st',
     'Referer': 'https://player.vidqueen.st/',
@@ -68,6 +69,20 @@ function langDisplay(sub) {
     return name;
 }
 
+async function fetchTmdbRuntime(isTv, id, season, episode) {
+    try {
+        const u = isTv
+            ? `https://api.themoviedb.org/3/tv/${id}/season/${season}/episode/${episode}?api_key=${TMDB_KEY}`
+            : `https://api.themoviedb.org/3/movie/${id}?api_key=${TMDB_KEY}`;
+        const r = await fetch(u, { signal: AbortSignal.timeout(4000) });
+        if (!r.ok) return 0;
+        const j = await r.json();
+        return Number(j && j.runtime) || 0;
+    } catch {
+        return 0;
+    }
+}
+
 async function resolve(type, ctx) {
     const isTv = type === 'tv';
     const id = parseInt(ctx && ctx.tmdbId, 10);
@@ -77,10 +92,13 @@ async function resolve(type, ctx) {
     const key = isTv ? `tv/${id}/${season}/${episode}` : `movie/${id}`;
     const url = `${BASE}/${key}.json`;
 
-    const res = await fetch(url, {
-        headers: Object.assign({}, PUNKFLIX_HEADERS, { Accept: 'application/json' }),
-        signal: AbortSignal.timeout(10000),
-    });
+    const [res, tmdbMin] = await Promise.all([
+        fetch(url, {
+            headers: Object.assign({}, PUNKFLIX_HEADERS, { Accept: 'application/json' }),
+            signal: AbortSignal.timeout(10000),
+        }),
+        fetchTmdbRuntime(isTv, id, season, episode),
+    ]);
     if (!res.ok) {
         throw new Error(`No source found on punkflix (HTTP ${res.status})`);
     }
@@ -94,6 +112,16 @@ async function resolve(type, ctx) {
     const hlsUrl = stream && (stream.hls || stream.original);
     if (typeof hlsUrl !== 'string' || !/^https:\/\//i.test(hlsUrl) || !/\.m3u8(\?|$)/i.test(hlsUrl)) {
         throw new Error('No HLS stream on punkflix');
+    }
+
+    // Guard against mis-indexed titles (e.g. punkflix mapping a wrong show to a TMDB ID).
+    const pfMin = data && data.duration_ms ? Math.round(data.duration_ms / 60000) : 0;
+    if (tmdbMin >= 20 && pfMin >= 10) {
+        const diffMin = Math.abs(pfMin - tmdbMin);
+        const diffRatio = diffMin / tmdbMin;
+        if (diffMin > 15 && diffRatio > 0.25) {
+            throw new Error(`No source found on punkflix (runtime mismatch: ${pfMin}m vs TMDB ${tmdbMin}m)`);
+        }
     }
 
     const captions = [];
